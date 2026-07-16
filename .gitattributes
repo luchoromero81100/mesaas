@@ -1,0 +1,3 @@
+# Normalizar line endings a LF en todo el repo (evita churn CRLF en Windows)
+* text=auto eol=lf
+*.png binary
