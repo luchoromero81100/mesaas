@@ -1,0 +1,31 @@
+# Dependencias
+node_modules/
+
+# Builds
+dist/
+dev-dist/
+build/
+*.tsbuildinfo
+
+# Cache de Vite
+.vite/
+
+# Variables de entorno — nunca commitear secretos (.env.example SÍ va al repo)
+.env
+.env.local
+.env.*.local
+
+# Cobertura de tests
+coverage/
+
+# Config local del skill impeccable
+.impeccable/config.local.json
+
+# Supabase (artefactos locales si algún día se usa la CLI)
+supabase/.temp/
+supabase/.branches/
+
+# Logs y sistema operativo
+*.log
+.DS_Store
+Thumbs.db
