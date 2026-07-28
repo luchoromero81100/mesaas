@@ -17,6 +17,7 @@ El cliente escanea el QR o acerca el celular al tag NFC (ambos apuntan a la mism
 
 - Categorías ordenables, ítems con nombre, descripción, precio y foto opcional.
 - Ítems marcados `is_available = false` se muestran como "agotado" (no ocultos) o se ocultan según config simple del admin (v1: mostrarlos deshabilitados).
+- El ABM **archiva, no borra**: "eliminar" un plato le pone `archived_at` y lo saca del menú del comensal, pero sigue listado en el panel para restaurarlo cuando el admin quiera. Son dos cosas distintas y la UI tiene que decirlo así: *agotado* = hoy no hay (se muestra tachado/deshabilitado), *archivado* = ya no lo vendemos (desaparece de la carta).
 - El menú es público por restaurante (no requiere sesión para verse, sí para pedir).
 
 **CA**: cambios del admin se reflejan sin redeploy; precios siempre en UYU con formato local.
@@ -44,10 +45,10 @@ Eventos que notifican: mesa abierta, pedido nuevo, cuenta pedida, pago aprobado.
 
 - Botón "Pedir la cuenta" → sesión pasa a `bill_requested`, notifica al staff, y el cliente ve el detalle consolidado de todos los pedidos de la sesión.
 - Botón "Pagar con Mercado Pago" → redirect a Checkout Pro del restaurante → al aprobarse, webhook cierra la sesión y el cliente ve pantalla de éxito.
-- Alternativa: staff marca pago manual (efectivo/POS) y cierra la sesión.
+- Alternativa: staff marca pago manual (efectivo/POS) y cierra la sesión. Va por la RPC `register_manual_payment` y es idempotente: tocar dos veces no cobra dos veces.
 - Si el pago falla o se cancela, la sesión queda en `bill_requested` y puede reintentar.
 
-**CA**: el monto cobrado coincide con la suma de `order_items` de la sesión; webhook idempotente; la mesa queda disponible para nueva sesión tras el cierre.
+**CA**: el monto cobrado coincide con `session_total()` de la sesión — suma de `qty × unit_price` de los pedidos **no cancelados** (un pedido cancelado no se cobra); webhook idempotente; una sesión no puede tener dos pagos aprobados; la mesa queda disponible para nueva sesión tras el cierre.
 
 ## F6 — Panel de mesero (PWA staff, rol waiter)
 

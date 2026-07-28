@@ -11,28 +11,45 @@
 - **Pago manual (caso 16)**: vía función Postgres `SECURITY DEFINER` (RPC) que valida rol/tenant
   del JWT, chequea status de la sesión, inserta el payment (`cash`/`pos`), cierra la sesión y
   registra el evento — atómico. `payments` no tiene política INSERT para roles cliente.
+  Implementado como `public.register_manual_payment(session_id, method)`; el monto lo calcula
+  `public.session_total()` y nunca viaja como parámetro.
 - **`events_log` (caso 18)**: SELECT permitido al `admin` del propio tenant (alimenta el
   historial de F7). Escritura solo server-side (service_role / funciones definer).
 
 ## Fixture común (setup con `service_role`, una sola vez por corrida)
 
-- **Restaurante A** y **Restaurante B**, cada uno con `mp_access_token` dummy y 1 branch.
+- **Restaurante A** y **Restaurante B**, activos, cada uno con `mp_access_token` dummy y 1 branch.
+  **Restaurante C suspendido** (`subscription_status = 'suspended'`) con menú, para el control
+  negativo del menú público.
 - Staff: `adminA`, `adminB`, `waiterA1`, `waiterA2`, `waiterB1` (usuarios Auth reales con
-  `restaurant_id` y `role` en `app_metadata`, más su fila en `users_profile`).
+  `restaurant_id` y `role` en `app_metadata`, más su fila en `users_profile`), y **`ghostA`**:
+  usuario Auth del tenant A **sin `restaurant_id` ni `role` en `app_metadata`**, para el caso 33.
 - Mesas: `A-t1`, `A-t2`, `B-t1` (con `qr_token`).
-- `waiter_tables`: waiterA1 → A-t1; waiterB1 → B-t1. **waiterA2 sin mesas asignadas.**
+- `waiter_tables`: waiterA1 → A-t1; waiterB1 → B-t1. **waiterA2 y ghostA sin mesas asignadas.**
 - Sesiones abiertas: `sA1` (mesa A-t1), `sA2` (mesa A-t2), `sB1` (mesa B-t1).
-- Menú: 1 categoría + 2 ítems por restaurante (uno con `is_available = false`).
-- 1 order con 2 `order_items` en `sA1`; 1 order en `sB1`.
-- 1 payment por restaurante.
-- 1 `push_subscription` para waiterA1, waiterA2 y waiterB1.
+- Menú: 1 categoría activa + 2 ítems por restaurante (uno con `is_available = false`). En A,
+  además: **1 categoría apagada** (`is_active = false`) con un ítem adentro y **1 ítem archivado**
+  (`archived_at not null`) en la categoría activa. Los tres casos se ocultan distinto y por
+  motivos distintos.
+- 1 order con 2 `order_items` en `sA1` (total 1600); 1 order en `sB1`.
+- 1 payment `pending` por restaurante.
+- 1 `push_subscription` para waiterA1, waiterA2, ghostA y waiterB1.
 - 1 fila de `events_log` por restaurante.
 
-**Identidades**: `service_role`, `adminA`, `adminB`, `waiterA1`, `waiterA2`, `anon`
-(anon key sin sesión), y JWT de sesión de mesa (casos 27–29, desde Fase 1).
+**Identidades**: `service_role`, `adminA`, `adminB`, `waiterA1`, `waiterA2`, `waiterB1`, `ghostA`,
+`anon` (anon key sin sesión), y JWT de sesión de mesa (casos 27–29, desde Fase 1). Las de B no son
+decorativas: la sección 3 se recorre también **en espejo** (B contra A), porque una policy
+asimétrica pasaría inadvertida probando en una sola dirección.
 
 **Convención "denegado"**: error explícito (`42501`) **o** efecto nulo (0 filas). En escrituras,
-el test debe **releer con `service_role`** y confirmar que el dato no cambió.
+el test debe **releer con `service_role`** y confirmar que el dato no cambió. El nombre de cada
+caso dice **qué capa** deniega (`[policy]`, `[FK]`, `[sin policy]`, `[grant]`, `[RPC]`): varios
+casos los frena una FK compuesta o la ausencia de policy, no una policy, y conviene saberlo.
+
+**Convivencia con el seed**: el test corre después de `seed/seed.sql` (paso 4 del README), así que
+toda aserción que no pase por RLS —bloque de `anon` y bloque de `service_role`— filtra por los
+tenants del fixture. Un conteo global fallaría por las filas del seed avisando de una fuga que no
+existe, y un falso positivo acá es peor que no tener el test.
 
 ## Sección 1 — Metadatos
 
@@ -51,11 +68,24 @@ el test debe **releer con `service_role`** y confirmar que el dato no cambió.
 
 ## Sección 3 — Cross-tenant por tabla (identidad: adminA)
 
-5. **[bloqueante] `restaurants`.** SELECT sin filtro → solo fila A; UPDATE/DELETE de B sin efecto;
-   INSERT denegado (alta solo superadmin vía service_role).
+5. **[bloqueante] `restaurants`.** SELECT sin filtro → **exactamente 1 fila**: la del propio
+   tenant. Cualquier staff (admin o waiter) lee las 5 columnas de branding de su restaurante
+   (`restaurants_staff_select`, scopeada por `app.current_restaurant_id()`); la fila de B no es
+   visible ni con el id en la mano. UPDATE/DELETE de B sin efecto; INSERT denegado (alta solo
+   superadmin vía service_role). Control positivo: el admin **sí** puede actualizar
+   `logo_url`/`primary_color` de su propio restaurante. Ese UPDATE depende de **las dos capas
+   juntas**: el `grant select` a nivel columna (Postgres exige el privilegio para el `WHERE`) y
+   la policy de SELECT (las policies de SELECT se aplican a toda lectura que haga un UPDATE,
+   `WHERE` incluido, no solo al `RETURNING`). Con el grant pero sin policy, el UPDATE afecta
+   **0 filas sin error** — falla silenciosa, verificada contra un Supabase real.
+   Regla general para el resto de las tablas: toda tabla con policy de UPDATE o DELETE necesita
+   además una policy de SELECT que cubra al mismo rol.
 6. **[bloqueante] Credenciales MP nunca legibles desde el cliente.** adminA, waiterA1 y anon no
-   pueden leer `mp_access_token`/`mp_public_key` **ni del propio restaurante**. `select=*` de
-   PostgREST tampoco las devuelve.
+   pueden leer `mp_access_token`/`mp_public_key`/`subscription_status` **ni del propio
+   restaurante**, aunque la fila sí sea visible por la policy del caso 5. Lo que lo impide es el
+   `grant` de columnas, una capa antes que RLS: da 42501, no 0 filas. `select=*` de PostgREST
+   tampoco las devuelve (muere con el mismo 42501). El guardarraíl de metadatos se asserta sobre
+   `has_column_privilege`, no sobre la ausencia de policies.
 7. **[bloqueante] `branches`.** Solo ve branch de A; INSERT con `restaurant_id = B`,
    UPDATE/DELETE de B denegados.
 8. **[bloqueante] `users_profile`.** Solo perfiles de A; INSERT cross, UPDATE de adminB,
@@ -74,15 +104,20 @@ el test debe **releer con `service_role`** y confirmar que el dato no cambió.
 15. **[bloqueante] `order_items`** (aislamiento vía join con `orders`). 0 filas de B visibles
     (incluso filtrando por `order_id` de B conocido); INSERT/UPDATE cross denegados.
     Sub-caso: INSERT en order propia de A con `menu_item_id` de B → denegado (política o constraint).
-16. **[bloqueante] `payments`.** Solo payments de A; INSERT cross, UPDATE (`status='approved'`),
-    DELETE denegados. Dentro del propio tenant: INSERT con `method='mp'` o `status='approved'`
-    desde cliente denegado (solo `mp-webhook` con service_role); UPDATE/DELETE de payments
-    existentes denegado (registro inmutable). Pago manual: solo vía RPC definer (ver decisiones).
-17. **[bloqueante] `push_subscriptions`** (keyed por `user_id`). waiterA1 solo ve/toca las suyas;
-    INSERT/UPDATE/DELETE sobre suscripciones de waiterB1 **y de waiterA2** (mismo tenant)
-    denegados. Aislamiento por usuario, no solo por tenant.
-18. **[bloqueante] `events_log` inmutable.** SELECT: admin ve solo eventos de A (decisión: admin
-    del tenant puede leer); waiter según spec. Toda escritura desde roles cliente denegada.
+16. **[bloqueante] `payments`.** Solo payments de A. **Ningún** INSERT/UPDATE/DELETE directo desde
+    roles cliente: la tabla no tiene políticas de escritura (registro inmutable; las únicas altas
+    son `mp-webhook` con service_role y la RPC definer). El pago manual se prueba vía
+    `register_manual_payment`: falla con sesión de otro tenant, con sesión inexistente, con
+    `method='mp'`, y para un waiter sin esa mesa asignada. Camino feliz (waiter dueño de la mesa):
+    el monto sale de `session_total()`, la sesión queda `closed` y se registran los eventos.
+    **Retry idempotente**: llamarla dos veces devuelve el mismo `payment_id` y no crea un segundo
+    pago (invariante clavada además por `uq_one_approved_payment_per_session`).
+17. **[bloqueante] `push_subscriptions`** (keyed por `user_id` **y** tenant). waiterA1 solo ve/toca
+    las suyas; INSERT/UPDATE/DELETE sobre suscripciones de waiterB1 **y de waiterA2** (mismo
+    tenant) denegados. Aislamiento por usuario, no solo por tenant.
+18. **[bloqueante] `events_log` inmutable.** SELECT: **solo el admin** del propio tenant (decisión:
+    la auditoría junta los pagos de todo el local, el waiter no la lee → waiterA1 y waiterB1 ven
+    0 filas). Toda escritura desde roles cliente denegada.
 
 ## Sección 4 — Rol waiter
 
@@ -92,9 +127,13 @@ el test debe **releer con `service_role`** y confirmar que el dato no cambió.
     `sA1`; waiterA1 sí (`sent → preparing`, cierre manual).
 21. **[importante] Waiter no se autoasigna mesas.** INSERT/DELETE en `waiter_tables` por waiters
     denegado (ABM del admin, F7).
-22. **[importante] Waiter no hace ABM.** INSERT/UPDATE en `menu_items`, `menu_categories`,
-    `tables`, `branches`, `users_profile` denegado. Lectura del menú propio permitida.
+22. **[importante] Waiter no hace ABM.** INSERT/UPDATE/DELETE en `menu_items`, `menu_categories`,
+    `tables`, `branches`, `users_profile` denegado. Lectura del menú y de las sucursales propias
+    permitida. Ojo con `branches`: es la tabla donde es más fácil que se cuele una policy `for all`
+    sin `is_admin()`, y por el `on delete set null` de `tables → branches` un DELETE ahí deja todas
+    las mesas del local sin sucursal.
 23. **[bloqueante] Waiter cross-tenant.** waiterA1 sobre datos de B: 0 filas / denegado.
+    Y en espejo: waiterB1 sobre datos de A.
 
 ## Sección 5 — Anon y JWT de sesión de mesa
 
@@ -103,9 +142,14 @@ el test debe **releer con `service_role`** y confirmar que el dato no cambió.
 25. **[bloqueante] Anon no escribe nada.** INSERT en `table_sessions`, `orders`, `order_items`,
     `payments`, `push_subscriptions`; UPDATE/DELETE spot: todo denegado.
 26. **[bloqueante] Lectura pública del menú (decisión tomada: políticas RLS específicas).**
-    anon puede SELECT `menu_categories`/`menu_items` activos (solo columnas de menú) y la vista
-    pública del restaurante (`name`, `slug`, branding). Esa vía NO expone `restaurants.mp_*`,
-    `tables.qr_token` ni ninguna otra tabla.
+    anon puede SELECT `menu_categories`/`menu_items` de tenants activos, y el branding por
+    `get_restaurant_by_slug(slug)` — función, no vista: de a un restaurante, sin poder listarlos
+    todos, y devolviendo solo `id, name, slug, logo_url, primary_color`. Esa vía NO expone
+    `restaurants.mp_*`, `subscription_status`, `tables.qr_token` ni ninguna otra tabla.
+    Se ocultan por motivos distintos y hay que probar los tres: categoría apagada
+    (`is_active = false`) → ni ella ni sus ítems; ítem archivado (`archived_at`) → no aparece;
+    tenant suspendido → no aparece nada. Y el control opuesto: el ítem **agotado**
+    (`is_available = false`) **sí** se muestra (F2), marcado como tal.
 27. **[bloqueante] JWT de sesión de mesa no abre PostgREST.** *(Skipeado hasta Fase 1.)*
     Bearer de mesa directo contra la API de datos se comporta como anon.
 28. **[bloqueante] JWT de mesa no cruza sesiones ni tenants.** *(Skipeado hasta Fase 1/2.)*

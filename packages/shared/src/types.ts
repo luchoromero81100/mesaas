@@ -54,6 +54,8 @@ export interface Restaurant {
    */
   mp_public_key: string | null;
   subscription_status: SubscriptionStatus;
+  logo_url: string | null;
+  primary_color: string | null;
   created_at: string;
 }
 
@@ -76,7 +78,8 @@ export interface UserProfile {
 export interface Table {
   id: string;
   restaurant_id: string;
-  branch_id: string;
+  /** Null si se borró la sucursal (FK con `on delete set null (branch_id)`). */
+  branch_id: string | null;
   number: number;
   /** Token del QR/NFC de la mesa. Regenerable por el admin (invalida el anterior). */
   qr_token: string;
@@ -85,6 +88,7 @@ export interface Table {
 
 /** Asignación mesero ↔ mesa. */
 export interface WaiterTable {
+  restaurant_id: string;
   waiter_id: string;
   table_id: string;
 }
@@ -116,7 +120,14 @@ export interface MenuItem {
   /** Precio en UYU. La precisión final en DB la define db-architect. */
   price: number;
   image_url: string | null;
+  /** "Hoy no hay": el plato SE MUESTRA al comensal marcado como agotado (F2). */
   is_available: boolean;
+  /**
+   * "Ya no lo vendemos": null = activo; con fecha = archivado (desaparece de la
+   * carta del comensal, el staff lo sigue viendo para restaurarlo).
+   * No confundir con `is_available`.
+   */
+  archived_at: string | null;
 }
 
 export interface Order {
@@ -132,6 +143,8 @@ export interface OrderItem {
   order_id: string;
   menu_item_id: string;
   qty: number;
+  /** Snapshot del nombre al momento de pedir: renombrar un plato no reescribe tickets históricos. */
+  item_name: string;
   /** Snapshot del precio al momento de pedir: cambiar el menú no altera pedidos pasados. */
   unit_price: number;
   notes: string | null;
@@ -152,6 +165,7 @@ export interface Payment {
 /** Suscripción Web Push (VAPID) de un usuario staff. */
 export interface PushSubscriptionRecord {
   id: string;
+  restaurant_id: string;
   user_id: string;
   endpoint: string;
   keys_p256dh: string;
